@@ -632,6 +632,9 @@
         const bOrig = b.id <= 30 ? 1 : 0;
         if (aOrig !== bOrig) return aOrig - bOrig;
       }
+      if (a.rarity === 'mythic' && a.id <= 30 && b.id <= 30) {
+        return b.id - a.id; // Card 30 -> #123, Card 29 -> #124
+      }
       return a.id - b.id;
     });
     const BINDER_POS = {};
