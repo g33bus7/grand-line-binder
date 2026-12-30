@@ -597,6 +597,7 @@
     let activeTab = Object.keys(state.collection).length < 2 ? 'packs' : 'levels'; // 'levels' | 'packs' | 'binder'
     let binderFilter = 'all'; // 'all' | 'owned' | rarity
     let binderSearch = '';
+    let binderSort = 'rarity'; // 'rarity' | 'power' | 'hp' | 'atk' | 'def' | 'level' | 'copies' | 'name'
     let packRevealState = null; // { pack, pulls: [{ card, isNew, flipped }] }
     let battle = null; // Active battle state
 
@@ -1618,6 +1619,17 @@
         { key: 'mythic', label: 'Yonko' },
       ];
 
+      const sortOptions = [
+        { key: 'rarity', label: 'Sort: Binder # (Rarity)' },
+        { key: 'power',  label: '⚡ Highest Power' },
+        { key: 'hp',     label: '❤️ Most Health (HP)' },
+        { key: 'atk',    label: '⚔️ Most Damage (ATK)' },
+        { key: 'def',    label: '🛡️ Most Defense (DEF)' },
+        { key: 'level',  label: '★ Highest Level' },
+        { key: 'copies', label: '🃏 Most Copies' },
+        { key: 'name',   label: '🔤 Name (A–Z)' },
+      ];
+
       const q = binderSearch.trim().toLowerCase();
       const filtered = BINDER_CARDS.filter(c => {
         if (q && !(c.name.toLowerCase().includes(q) || c.crew.toLowerCase().includes(q) || String(BINDER_POS[c.id]).includes(q) || String(c.id).includes(q))) return false;
@@ -1625,6 +1637,24 @@
         if (binderFilter === 'owned') return !!state.collection[c.id];
         return c.rarity === binderFilter;
       });
+
+      if (binderSort !== 'rarity') {
+        filtered.sort((a, b) => {
+          const sa = getCardStats(a.id);
+          const sb = getCardStats(b.id);
+          const oa = state.collection[a.id] ? 1 : 0;
+          const ob = state.collection[b.id] ? 1 : 0;
+          let diff = 0;
+          if (binderSort === 'power') diff = sb.power - sa.power;
+          else if (binderSort === 'hp') diff = sb.hp - sa.hp;
+          else if (binderSort === 'atk') diff = sb.atk - sa.atk;
+          else if (binderSort === 'def') diff = sb.def - sa.def;
+          else if (binderSort === 'level') diff = (ob - oa) || (sb.stars - sa.stars) || (sb.power - sa.power);
+          else if (binderSort === 'copies') diff = (ob - oa) || (sb.copies - sa.copies) || (sb.power - sa.power);
+          else if (binderSort === 'name') diff = a.name.localeCompare(b.name);
+          return diff || (sb.power - sa.power) || (BINDER_POS[a.id] - BINDER_POS[b.id]);
+        });
+      }
 
       container.innerHTML = `
         <div class="space-y-4">
@@ -1641,9 +1671,12 @@
               <div class="h-full bg-[var(--primary)] transition-all duration-500" style="width:${pct}%"></div>
             </div>
 
-            <!-- Search & Filters -->
+            <!-- Search, Sort & Filters -->
             <div class="flex flex-wrap items-center gap-2 pt-1">
               <input id="binder-search" type="search" value="${binderSearch.replace(/"/g, '&quot;')}" placeholder="Search ${CARDS.length} cards by name or crew..." class="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none focus:border-[var(--primary)]" />
+              <select id="binder-sort" aria-label="Sort cards" class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] focus:outline-none focus:border-[var(--primary)] cursor-pointer">
+                ${sortOptions.map(s => `<option value="${s.key}" ${binderSort === s.key ? 'selected' : ''}>${s.label}</option>`).join('')}
+              </select>
             </div>
             <div class="flex flex-wrap gap-1.5">
               ${filters.map(f => `
@@ -1723,6 +1756,13 @@
           render();
           const nextEl = document.getElementById('binder-search');
           if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+        });
+      }
+      const sortEl = document.getElementById('binder-sort');
+      if (sortEl) {
+        sortEl.addEventListener('change', (ev) => {
+          binderSort = ev.target.value;
+          render();
         });
       }
       container.querySelectorAll('[data-binder-filter]').forEach(btn => {
