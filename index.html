@@ -622,6 +622,20 @@
       return CARDS.find(c => c.id === id);
     }
 
+    const BINDER_RARITY_ORDER = { common: 0, rare: 1, epic: 2, legendary: 3, mythic: 4 };
+    const BINDER_CARDS = [...CARDS].sort((a, b) => {
+      const rDiff = BINDER_RARITY_ORDER[a.rarity] - BINDER_RARITY_ORDER[b.rarity];
+      if (rDiff !== 0) return rDiff;
+      if (a.rarity === 'legendary') {
+        const aOrig = a.id <= 30 ? 1 : 0;
+        const bOrig = b.id <= 30 ? 1 : 0;
+        if (aOrig !== bOrig) return aOrig - bOrig;
+      }
+      return a.id - b.id;
+    });
+    const BINDER_POS = {};
+    BINDER_CARDS.forEach((c, idx) => { BINDER_POS[c.id] = idx + 1; });
+
     function getCardStats(cardId) {
       const base = getCardById(cardId);
       const owned = state.collection[cardId];
@@ -1604,14 +1618,13 @@
         { key: 'mythic', label: 'Yonko' },
       ];
 
-      const rarityOrder = { common: 0, rare: 1, epic: 2, legendary: 3, mythic: 4 };
       const q = binderSearch.trim().toLowerCase();
-      const filtered = CARDS.filter(c => {
-        if (q && !(c.name.toLowerCase().includes(q) || c.crew.toLowerCase().includes(q) || String(c.id).includes(q))) return false;
+      const filtered = BINDER_CARDS.filter(c => {
+        if (q && !(c.name.toLowerCase().includes(q) || c.crew.toLowerCase().includes(q) || String(BINDER_POS[c.id]).includes(q) || String(c.id).includes(q))) return false;
         if (binderFilter === 'all') return true;
         if (binderFilter === 'owned') return !!state.collection[c.id];
         return c.rarity === binderFilter;
-      }).sort((a, b) => (rarityOrder[a.rarity] - rarityOrder[b.rarity]) || (a.id - b.id));
+      });
 
       container.innerHTML = `
         <div class="space-y-4">
@@ -1648,7 +1661,7 @@
             ${filtered.map(card => {
               const owned = state.collection[card.id];
               const r = RARITIES[card.rarity];
-              const num = String(card.id).padStart(3, '0');
+              const num = String(BINDER_POS[card.id]).padStart(3, '0');
               if (!owned) {
                 return `
                   <div class="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--content)]/60 p-3.5 h-80 flex flex-col justify-between opacity-65">
@@ -1740,7 +1753,7 @@
           <div>
             <div class="flex items-center gap-2">
               <span class="text-xs font-bold px-2 py-0.5 rounded-full" style="background:${r.bg}; color:${r.color}">${r.label}</span>
-              <span class="text-xs text-[var(--muted-foreground)]">#${String(card.id).padStart(3, '0')}</span>
+              <span class="text-xs text-[var(--muted-foreground)]">#${String(BINDER_POS[card.id]).padStart(3, '0')}</span>
             </div>
             <h3 class="text-base font-bold mt-0.5">${card.name}</h3>
             <div class="text-xs text-[var(--muted-foreground)]">${card.crew} • Bounty: ฿${card.bounty}</div>
