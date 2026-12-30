@@ -634,9 +634,16 @@
       return { hp, atk, def, stars, copies: owned ? owned.copies : 0, power };
     }
 
-    function copiesNeededForNextStar(stars) {
-      // ★1->2: 2 copies, ★2->3: 3 copies, ★3->4: 4 copies, ★4->5: 5 copies
-      return stars + 1;
+    const MAX_CARD_LEVEL = 10;
+
+    function copiesNeededForNextStar(level) {
+      // Lv.1->2: 2, Lv.2->3: 2, Lv.3->4: 3, Lv.4->5: 3, Lv.5->6: 4, Lv.6->7: 4, Lv.7->8: 5, Lv.8->9: 5, Lv.9->10: 6
+      return Math.min(6, Math.floor((level + 3) / 2));
+    }
+
+    function berryCostForNextLevel(level, rarity) {
+      const base = { common: 40, rare: 70, epic: 120, legendary: 200, mythic: 320 }[rarity] || 50;
+      return Math.round(base * level);
     }
 
     function getSynergy(cardIds) {
@@ -1032,8 +1039,11 @@
       `;
     }
 
-    function renderStars(count) {
-      return `<span class="text-[var(--warning)] tracking-tight">${'★'.repeat(count)}<span class="opacity-25">${'★'.repeat(5 - count)}</span></span>`;
+    function renderStars(level) {
+      if (level >= MAX_CARD_LEVEL) {
+        return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--warning)]/20 text-[var(--warning)] font-extrabold text-[11px]">★ Lv. 10 MAX</span>`;
+      }
+      return `<span class="text-[var(--warning)] font-bold">★ Lv. ${level}<span class="text-[var(--muted-foreground)] font-normal">/${MAX_CARD_LEVEL}</span></span>`;
     }
 
     // =========================================================================
@@ -1655,7 +1665,8 @@
               }
               const st = getCardStats(card.id);
               const need = copiesNeededForNextStar(st.stars);
-              const canUpgrade = st.stars < 5 && st.copies >= need;
+              const berryCost = berryCostForNextLevel(st.stars, card.rarity);
+              const canUpgrade = st.stars < MAX_CARD_LEVEL && (st.copies >= need || state.berries >= berryCost);
               return `
                 <button data-inspect-card="${card.id}" class="text-left rounded-2xl border-2 bg-[var(--card)] card-rarity-${card.rarity} overflow-hidden h-80 flex flex-col justify-between relative cursor-pointer hover:scale-[1.02] transition-transform">
                   ${(card.rarity === 'legendary' || card.rarity === 'mythic') ? '<div class="absolute inset-0 foil-overlay pointer-events-none opacity-55 z-20"></div>' : ''}
@@ -1679,7 +1690,7 @@
                       </div>
                       <div class="flex items-center justify-between text-xs px-0.5">
                         <span class="text-[var(--muted-foreground)]">Copies: ${st.copies}</span>
-                        ${canUpgrade ? '<span class="font-bold text-[var(--success)]">↑ Rank Up!</span>' : `<span class="text-[var(--muted-foreground)]">Pwr ${st.power}</span>`}
+                        ${canUpgrade ? '<span class="font-bold text-[var(--success)]">↑ Level Up!</span>' : `<span class="text-[var(--muted-foreground)]">Pwr ${st.power}</span>`}
                       </div>
                     </div>
                   </div>
@@ -1717,7 +1728,9 @@
       const st = getCardStats(cardId);
       const r = RARITIES[card.rarity];
       const need = copiesNeededForNextStar(st.stars);
-      const canUpgrade = st.stars < 5 && st.copies >= need;
+      const berryCost = berryCostForNextLevel(st.stars, card.rarity);
+      const canUpgradeCopies = st.stars < MAX_CARD_LEVEL && st.copies >= need;
+      const canUpgradeBerries = st.stars < MAX_CARD_LEVEL && state.berries >= berryCost;
       const overlay = document.getElementById('modal-overlay');
       const content = document.getElementById('modal-content');
 
@@ -1740,7 +1753,7 @@
 
         <div class="flex items-center justify-between bg-[var(--content)] rounded-xl p-3">
           <div>
-            <div class="text-xs text-[var(--muted-foreground)]">Rank</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Card Level</div>
             <div class="text-base">${renderStars(st.stars)}</div>
           </div>
           <div class="text-right">
@@ -1777,9 +1790,11 @@
           ${(state.customPhotos && state.customPhotos[resolveCharKey(card.artKey || card.name)]) ? `<button id="btn-reset-photo" class="px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer">Reset Photo</button>` : ''}
         </div>
 
-        <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2">
+        <div class="pt-2 border-t border-[var(--card-border)] space-y-2.5">
           <div class="text-xs text-[var(--muted-foreground)]">
-            ${st.stars >= 5 ? `Max Rank Reached! (Copies: <strong>${st.copies}</strong>)` : `Copies owned: <strong>${st.copies}</strong> / ${need} needed for ★${st.stars + 1}`}
+            ${st.stars >= MAX_CARD_LEVEL
+              ? `🏆 Max Level 10 Reached! (Copies: <strong>${st.copies}</strong>)`
+              : `Next: <strong>Lv. ${st.stars + 1}</strong> • Fuse <strong>${st.copies}/${need} copies</strong> or train with <strong>฿${berryCost.toLocaleString()}</strong>`}
           </div>
           <div class="flex flex-wrap items-center gap-2">
             ${st.copies > 1 ? `
@@ -1787,12 +1802,18 @@
                 💰 Sell 1 Copy (+฿${r.sellValue.toLocaleString()})
               </button>
             ` : ''}
-            ${st.stars < 5 ? `
-              <button id="btn-rank-up" ${canUpgrade ? '' : 'disabled'}
-                class="px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-                  canUpgrade ? 'bg-[var(--success)] text-white hover:opacity-90' : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
+            ${st.stars < MAX_CARD_LEVEL ? `
+              <button id="btn-rank-up" ${canUpgradeCopies ? '' : 'disabled'}
+                class="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                  canUpgradeCopies ? 'bg-[var(--success)] text-white hover:opacity-90' : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
                 }">
-                Rank Up to ★${st.stars + 1}
+                ↑ Lv.${st.stars + 1} (${need} Copies)
+              </button>
+              <button id="btn-train-berries" ${canUpgradeBerries ? '' : 'disabled'}
+                class="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                  canUpgradeBerries ? 'bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90' : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
+                }">
+                ⚡ Train to Lv.${st.stars + 1} (฿${berryCost.toLocaleString()})
               </button>
             ` : ''}
           </div>
@@ -1839,11 +1860,21 @@
         });
       }
       const upBtn = document.getElementById('btn-rank-up');
-      if (upBtn && canUpgrade) {
+      if (upBtn && canUpgradeCopies) {
         upBtn.addEventListener('click', () => {
           state.collection[cardId].copies -= need;
           if (state.collection[cardId].copies < 1) state.collection[cardId].copies = 1; // always keep the base card
-          state.collection[cardId].stars += 1;
+          state.collection[cardId].stars = Math.min(MAX_CARD_LEVEL, state.collection[cardId].stars + 1);
+          saveState();
+          openCardModal(cardId);
+          render();
+        });
+      }
+      const trainBtn = document.getElementById('btn-train-berries');
+      if (trainBtn && canUpgradeBerries) {
+        trainBtn.addEventListener('click', () => {
+          state.berries -= berryCost;
+          state.collection[cardId].stars = Math.min(MAX_CARD_LEVEL, state.collection[cardId].stars + 1);
           saveState();
           openCardModal(cardId);
           render();
