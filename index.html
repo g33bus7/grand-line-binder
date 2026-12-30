@@ -1747,37 +1747,67 @@
           <button id="modal-close" class="px-2 py-1 rounded-lg text-xs border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">✕</button>
         </div>
 
-        <div class="w-full h-72 rounded-xl overflow-hidden border-2 card-rarity-${card.rarity} bg-black/30 flex items-center justify-center shadow-md">
+        <div class="w-full h-52 rounded-xl overflow-hidden border-2 card-rarity-${card.rarity} bg-black/30 flex items-center justify-center shadow-md">
           ${renderPortrait(card.artKey || card.name, 'w-full h-full')}
         </div>
 
-        <div class="flex items-center justify-between bg-[var(--content)] rounded-xl p-3">
-          <div>
-            <div class="text-xs text-[var(--muted-foreground)]">Card Level</div>
-            <div class="text-base">${renderStars(st.stars)}</div>
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="text-xs text-[var(--muted-foreground)]">Card Level</div>
+              <div class="text-base">${renderStars(st.stars)}</div>
+            </div>
+            <div class="text-right">
+              <div class="text-xs text-[var(--muted-foreground)]">Total Power</div>
+              <div class="text-base font-bold tabular-nums">${st.power}</div>
+            </div>
           </div>
-          <div class="text-right">
-            <div class="text-xs text-[var(--muted-foreground)]">Total Power</div>
-            <div class="text-base font-bold tabular-nums">${st.power}</div>
+
+          <div class="text-xs text-[var(--muted-foreground)]">
+            ${st.stars >= MAX_CARD_LEVEL
+              ? `🏆 Max Level 10 Reached! (Copies: <strong>${st.copies}</strong>)`
+              : `Next: <strong>Lv. ${st.stars + 1}</strong> • Fuse <strong>${st.copies}/${need} copies</strong> or train with <strong>฿${berryCost.toLocaleString()}</strong>`}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            ${st.stars < MAX_CARD_LEVEL ? `
+              <button id="btn-rank-up" ${canUpgradeCopies ? '' : 'disabled'}
+                class="flex-1 min-w-[130px] px-3 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                  canUpgradeCopies ? 'bg-[var(--success)] text-white hover:opacity-90' : 'bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] opacity-55 cursor-not-allowed'
+                }">
+                ↑ Lv.${st.stars + 1} (${need} Copies)
+              </button>
+              <button id="btn-train-berries" ${canUpgradeBerries ? '' : 'disabled'}
+                class="flex-1 min-w-[140px] px-3 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                  canUpgradeBerries ? 'bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90' : 'bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] opacity-55 cursor-not-allowed'
+                }">
+                ⚡ Train Lv.${st.stars + 1} (฿${berryCost.toLocaleString()})
+              </button>
+            ` : ''}
+            ${st.copies > 1 ? `
+              <button id="btn-sell-copy" class="px-3 py-2 rounded-xl text-xs font-bold bg-[var(--warning)] text-black hover:opacity-90 cursor-pointer">
+                💰 Sell 1 Copy (+฿${r.sellValue.toLocaleString()})
+              </button>
+            ` : ''}
           </div>
         </div>
 
         <div class="grid grid-cols-3 gap-2 text-center">
-          <div class="p-2.5 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="p-2 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
             <div class="text-xs text-[var(--muted-foreground)]">HP</div>
-            <div class="text-base font-bold tabular-nums">❤️ ${st.hp}</div>
+            <div class="text-sm font-bold tabular-nums">❤️ ${st.hp}</div>
           </div>
-          <div class="p-2.5 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="p-2 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
             <div class="text-xs text-[var(--muted-foreground)]">ATK</div>
-            <div class="text-base font-bold tabular-nums">⚔️ ${st.atk}</div>
+            <div class="text-sm font-bold tabular-nums">⚔️ ${st.atk}</div>
           </div>
-          <div class="p-2.5 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
+          <div class="p-2 rounded-xl bg-[var(--content)] border border-[var(--card-border)]">
             <div class="text-xs text-[var(--muted-foreground)]">DEF</div>
-            <div class="text-base font-bold tabular-nums">🛡️ ${st.def}</div>
+            <div class="text-sm font-bold tabular-nums">🛡️ ${st.def}</div>
           </div>
         </div>
 
-        <div class="p-3 rounded-xl bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+        <div class="p-2.5 rounded-xl bg-[var(--content)] border border-[var(--card-border)] space-y-0.5">
           <div class="text-xs font-bold text-[var(--primary)]">⚡ Special Move: ${card.special.name}</div>
           <div class="text-xs text-[var(--muted-foreground)]">${card.special.desc}</div>
         </div>
@@ -1788,35 +1818,6 @@
             <input id="input-card-photo" type="file" accept="image/*" class="hidden" />
           </label>
           ${(state.customPhotos && state.customPhotos[resolveCharKey(card.artKey || card.name)]) ? `<button id="btn-reset-photo" class="px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer">Reset Photo</button>` : ''}
-        </div>
-
-        <div class="pt-2 border-t border-[var(--card-border)] space-y-2.5">
-          <div class="text-xs text-[var(--muted-foreground)]">
-            ${st.stars >= MAX_CARD_LEVEL
-              ? `🏆 Max Level 10 Reached! (Copies: <strong>${st.copies}</strong>)`
-              : `Next: <strong>Lv. ${st.stars + 1}</strong> • Fuse <strong>${st.copies}/${need} copies</strong> or train with <strong>฿${berryCost.toLocaleString()}</strong>`}
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            ${st.copies > 1 ? `
-              <button id="btn-sell-copy" class="px-3 py-2 rounded-xl text-xs font-bold bg-[var(--warning)] text-black hover:opacity-90 cursor-pointer">
-                💰 Sell 1 Copy (+฿${r.sellValue.toLocaleString()})
-              </button>
-            ` : ''}
-            ${st.stars < MAX_CARD_LEVEL ? `
-              <button id="btn-rank-up" ${canUpgradeCopies ? '' : 'disabled'}
-                class="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-                  canUpgradeCopies ? 'bg-[var(--success)] text-white hover:opacity-90' : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
-                }">
-                ↑ Lv.${st.stars + 1} (${need} Copies)
-              </button>
-              <button id="btn-train-berries" ${canUpgradeBerries ? '' : 'disabled'}
-                class="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-                  canUpgradeBerries ? 'bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90' : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
-                }">
-                ⚡ Train to Lv.${st.stars + 1} (฿${berryCost.toLocaleString()})
-              </button>
-            ` : ''}
-          </div>
         </div>
       `;
 
