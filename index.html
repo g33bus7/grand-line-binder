@@ -1604,13 +1604,14 @@
         { key: 'mythic', label: 'Yonko' },
       ];
 
+      const rarityOrder = { common: 0, rare: 1, epic: 2, legendary: 3, mythic: 4 };
       const q = binderSearch.trim().toLowerCase();
       const filtered = CARDS.filter(c => {
         if (q && !(c.name.toLowerCase().includes(q) || c.crew.toLowerCase().includes(q) || String(c.id).includes(q))) return false;
         if (binderFilter === 'all') return true;
         if (binderFilter === 'owned') return !!state.collection[c.id];
         return c.rarity === binderFilter;
-      });
+      }).sort((a, b) => (rarityOrder[a.rarity] - rarityOrder[b.rarity]) || (a.id - b.id));
 
       container.innerHTML = `
         <div class="space-y-4">
