@@ -2278,22 +2278,90 @@
     }
 
     const ONLINE_LOBBY_TOPIC = 'grand-line-binder/v2/lobby';
+    const ONLINE_PRESENCE_TOPIC = 'grand-line-binder/v2/presence';
     const ONLINE_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
     const ONLINE_MY_ID = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
     let onlineState = {
       searching: false,
-      status: 'idle', // 'idle' | 'connecting' | 'searching' | 'matched'
+      realOnly: true, // Default ON: only match real human players (no bots!)
+      status: 'idle', // 'idle' | 'searching' | 'room_wait' | 'matched'
       netStatus: 'offline', // 'offline' | 'connected'
       logs: [],
       skippedIds: new Set(),
+      peers: {}, // { [id]: { name, power, seeking, lastSeen } }
+      roomCode: '',
+      joinInput: '',
       mqtt: null,
+      presenceTimer: null,
       seekTimer: null,
       fallbackTimers: [],
       remoteTurnTimer: null,
       activeMatchId: null,
       checkedCount: 0,
     };
+
+    function getLivePlayersCount() {
+      const now = Date.now();
+      let count = 1; // Include self
+      Object.keys(onlineState.peers).forEach(id => {
+        if (now - onlineState.peers[id].lastSeen > 14000) {
+          delete onlineState.peers[id];
+        } else {
+          count++;
+        }
+      });
+      return count;
+    }
+
+    function ensureOnlineSocket() {
+      if (onlineState.mqtt && !onlineState.mqtt.closed) return;
+      onlineState.mqtt = new MiniMQTT(
+        ONLINE_BROKER_URL,
+        (topic, msg) => handleOnlinePacket(topic, msg),
+        (st) => {
+          onlineState.netStatus = st;
+          if (st === 'connected') {
+            onlineState.mqtt.subscribe(ONLINE_PRESENCE_TOPIC);
+            onlineState.mqtt.subscribe(ONLINE_LOBBY_TOPIC);
+            if (onlineState.roomCode) {
+              onlineState.mqtt.subscribe(`grand-line-binder/v2/room/${onlineState.roomCode}`);
+            }
+            sendPresenceHeartbeat();
+            if (onlineState.presenceTimer) clearInterval(onlineState.presenceTimer);
+            onlineState.presenceTimer = setInterval(sendPresenceHeartbeat, 4000);
+            if (onlineState.searching && onlineState.status === 'searching') {
+              addOnlineLog(`🌐 Connected to Live Online Lobby! Scanning for real players...`, 'good');
+              onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
+            } else if (onlineState.searching && onlineState.status === 'room_wait' && onlineState.roomCode) {
+              addOnlineLog(`🔑 Room ${onlineState.roomCode} is live! Share this code with your friend.`, 'good');
+              onlineState.mqtt.publish(`grand-line-binder/v2/room/${onlineState.roomCode}`, { type: 'room_host', code: onlineState.roomCode, from: getMyOnlineProfile() });
+            }
+          }
+          if (activeTab === 'online' && !battle) render();
+        }
+      );
+      onlineState.mqtt.connect('glb_' + ONLINE_MY_ID);
+    }
+
+    function sendPresenceHeartbeat() {
+      if (!onlineState.mqtt || !onlineState.mqtt.connected) return;
+      const me = getMyOnlineProfile();
+      onlineState.mqtt.publish(ONLINE_PRESENCE_TOPIC, {
+        type: 'presence',
+        id: me.id,
+        name: me.name,
+        power: me.power,
+        seeking: onlineState.searching,
+        ts: Date.now(),
+      });
+      // Prune stale peers and refresh live counter if on Online tab
+      const prevCount = Object.keys(onlineState.peers).length;
+      getLivePlayersCount();
+      if (Object.keys(onlineState.peers).length !== prevCount && activeTab === 'online' && !battle) {
+        render();
+      }
+    }
 
     function addOnlineLog(text, tone = 'info') {
       onlineState.logs.unshift({ text, tone, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) });
@@ -2340,7 +2408,6 @@
       const eachTarget = desired / 2;
       const pool = CARDS.filter(c => c.rarity !== 'special');
       const pickCard = (excludeId) => {
-        // Pick a card & star level (1..10) whose power closely matches eachTarget
         let best = null;
         for (let attempt = 0; attempt < 28; attempt++) {
           const c = pool[Math.floor(Math.random() * pool.length)];
@@ -2379,11 +2446,13 @@
       if (onlineState.remoteTurnTimer) { clearTimeout(onlineState.remoteTurnTimer); onlineState.remoteTurnTimer = null; }
     }
 
-    function cancelOnlineMatchmaking(keepSocket = false) {
+    function cancelOnlineMatchmaking(keepSocket = true) {
       stopOnlineTimers();
       onlineState.searching = false;
       onlineState.status = 'idle';
+      onlineState.roomCode = '';
       if (!keepSocket && onlineState.mqtt) {
+        if (onlineState.presenceTimer) { clearInterval(onlineState.presenceTimer); onlineState.presenceTimer = null; }
         onlineState.mqtt.close();
         onlineState.mqtt = null;
         onlineState.netStatus = 'offline';
@@ -2391,9 +2460,82 @@
       if (activeTab === 'online' && !battle) render();
     }
 
+    function generateRoomCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = '';
+      for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      return code;
+    }
+
+    function createFriendRoom() {
+      if (state.selectedSquad.length !== 2) return;
+      cancelOnlineMatchmaking(true);
+      const code = generateRoomCode();
+      onlineState.searching = true;
+      onlineState.status = 'room_wait';
+      onlineState.roomCode = code;
+      onlineState.logs = [];
+      ensureOnlineSocket();
+      const topic = `grand-line-binder/v2/room/${code}`;
+      if (onlineState.mqtt) onlineState.mqtt.subscribe(topic);
+      addOnlineLog(`🔑 Created Friend Room: ${code} — Share this 4-letter code with your friend!`, 'good');
+      onlineState.seekTimer = setInterval(() => {
+        if (onlineState.searching && onlineState.status === 'room_wait' && onlineState.mqtt && onlineState.mqtt.connected) {
+          onlineState.mqtt.publish(topic, { type: 'room_host', code, from: getMyOnlineProfile() });
+        }
+      }, 1500);
+      render();
+    }
+
+    function joinFriendRoom(rawCode) {
+      if (state.selectedSquad.length !== 2) return;
+      const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+      if (code.length < 4) {
+        addOnlineLog(`⚠️ Enter a valid 4-letter Room Code to join a friend!`, 'warn');
+        return;
+      }
+      cancelOnlineMatchmaking(true);
+      onlineState.searching = true;
+      onlineState.status = 'room_wait';
+      onlineState.roomCode = code;
+      onlineState.logs = [];
+      ensureOnlineSocket();
+      const topic = `grand-line-binder/v2/room/${code}`;
+      if (onlineState.mqtt) onlineState.mqtt.subscribe(topic);
+      addOnlineLog(`🔑 Joining Friend Room ${code}... Waiting for host to connect!`, 'info');
+      const sendJoin = () => {
+        if (onlineState.searching && onlineState.status === 'room_wait' && onlineState.mqtt && onlineState.mqtt.connected) {
+          onlineState.mqtt.publish(topic, { type: 'room_join', code, from: getMyOnlineProfile() });
+        }
+      };
+      sendJoin();
+      onlineState.seekTimer = setInterval(sendJoin, 1500);
+      render();
+    }
+
     function handleOnlinePacket(topic, msg) {
       if (!msg || !msg.type) return;
-      if (topic === ONLINE_LOBBY_TOPIC && onlineState.searching) {
+      if (topic === ONLINE_PRESENCE_TOPIC && msg.type === 'presence' && msg.id && msg.id !== ONLINE_MY_ID) {
+        const had = !!onlineState.peers[msg.id];
+        onlineState.peers[msg.id] = { name: msg.name, power: msg.power, seeking: !!msg.seeking, lastSeen: Date.now() };
+        if (!had && activeTab === 'online' && !battle) render();
+        return;
+      }
+      // Friend Room Code handshake
+      if (onlineState.searching && onlineState.status === 'room_wait' && onlineState.roomCode && topic === `grand-line-binder/v2/room/${onlineState.roomCode}`) {
+        if (msg.from && msg.from.id === ONLINE_MY_ID) return;
+        const me = getMyOnlineProfile();
+        if (msg.type === 'room_join' && msg.from) {
+          const matchId = 'room_' + onlineState.roomCode + '_' + Date.now().toString(36).slice(-4);
+          onlineState.mqtt.publish(topic, { type: 'room_start', matchId, from: me, to: msg.from.id });
+          beginLiveP2PMatch(matchId, msg.from, true);
+        } else if (msg.type === 'room_start' && msg.to === ONLINE_MY_ID && msg.from) {
+          beginLiveP2PMatch(msg.matchId, msg.from, false);
+        }
+        return;
+      }
+      // Public Fairness Lobby
+      if (topic === ONLINE_LOBBY_TOPIC && onlineState.searching && onlineState.status === 'searching') {
         if (msg.from && msg.from.id === ONLINE_MY_ID) return;
         const me = getMyOnlineProfile();
 
@@ -2407,7 +2549,6 @@
             addOnlineLog(`🔎 Checked ${opp.name} (Power ${opp.power} vs your ${me.power}) — ❌ Unfair (${why})! Routing them to a ${check.reason === 'too_strong' ? 'stronger' : 'weaker'} player & searching again...`, 'warn');
             return;
           }
-          // Fair human player found! Deterministic initiator (lower ID sends match_offer)
           addOnlineLog(`🔎 Checked ${opp.name} (Power ${opp.power} vs your ${me.power}) — ✅ FAIR MATCH (${check.pct}% diff)! Connecting...`, 'good');
           if (ONLINE_MY_ID < opp.id) {
             const matchId = 'm_' + ONLINE_MY_ID.slice(2, 7) + '_' + opp.id.slice(2, 7) + '_' + Date.now().toString(36).slice(-4);
@@ -2441,17 +2582,18 @@
       stopOnlineTimers();
       onlineState.searching = false;
       onlineState.status = 'matched';
+      onlineState.roomCode = '';
       onlineState.activeMatchId = matchId;
       if (onlineState.mqtt) {
         onlineState.mqtt.subscribe(`grand-line-binder/v2/match/${matchId}`);
       }
-      addOnlineLog(`✅ LIVE FAIR MATCH vs ${oppProfile.name} (Power ${oppProfile.power})! Entering 3D Arena...`, 'good');
+      addOnlineLog(`✅ LIVE REAL PLAYER MATCH vs ${oppProfile.name} (Power ${oppProfile.power})! Entering 3D Arena...`, 'good');
       setTimeout(() => startOnlineBattle(oppProfile, { isLiveP2P: true, matchId, myFirst }), 650);
     }
 
     function startOnlineMatchmaking() {
       if (state.selectedSquad.length !== 2) return;
-      cancelOnlineMatchmaking(false);
+      cancelOnlineMatchmaking(true);
       const me = getMyOnlineProfile();
       onlineState.searching = true;
       onlineState.status = 'searching';
@@ -2459,54 +2601,51 @@
       onlineState.skippedIds = new Set();
       onlineState.checkedCount = 0;
 
-      addOnlineLog(`📡 Joining Online Mode as "${me.name}" (Your Squad Power: ${me.power})...`, 'info');
-      addOnlineLog(`🔍 Searching for another player online and checking accounts for a fair match (±25% Power)...`, 'info');
-
-      onlineState.mqtt = new MiniMQTT(
-        ONLINE_BROKER_URL,
-        (topic, msg) => handleOnlinePacket(topic, msg),
-        (st) => {
-          onlineState.netStatus = st;
-          if (st === 'connected' && onlineState.searching) {
-            addOnlineLog(`🌐 Connected to Live Online Lobby! Scanning for players...`, 'good');
-            onlineState.mqtt.subscribe(ONLINE_LOBBY_TOPIC);
-            onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
-            onlineState.seekTimer = setInterval(() => {
-              if (onlineState.searching && onlineState.mqtt) {
-                onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
-              }
-            }, 1600);
-          }
-          if (activeTab === 'online' && !battle) render();
-        }
+      addOnlineLog(`📡 Searching as "${me.name}" (Your Squad Power: ${me.power})...`, 'info');
+      addOnlineLog(
+        onlineState.realOnly
+          ? `👤 Real Players Only ON — waiting for an actual human player with a fair squad (±25% Power). No bots!`
+          : `🔍 Searching for a fair human player (±25% Power), with ranked bot fallback if lobby is empty...`,
+        'info'
       );
-      onlineState.mqtt.connect('glb_' + ONLINE_MY_ID);
 
-      // If no fair live human is online right at this moment, run fairness checks against ranked online accounts so you always get a fair match!
-      const t1 = setTimeout(() => {
-        if (!onlineState.searching) return;
-        const unfairSide = me.power < 900 ? 'too_strong' : 'too_weak';
-        const unfairAcc = buildRankedAccount(me.power, unfairSide);
-        onlineState.checkedCount += 1;
-        const why = unfairSide === 'too_strong' ? 'too strong' : 'too weak';
-        addOnlineLog(`🔎 Checked ${unfairAcc.name}'s account (Power ${unfairAcc.power} vs your ${me.power}) — ❌ Unfair (${why})! Matching them with a ${unfairSide === 'too_strong' ? 'stronger' : 'weaker'} player & finding someone fairer...`, 'warn');
-      }, 4500);
+      ensureOnlineSocket();
+      if (onlineState.mqtt && onlineState.mqtt.connected) {
+        onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: me });
+      }
+      onlineState.seekTimer = setInterval(() => {
+        if (onlineState.searching && onlineState.status === 'searching' && onlineState.mqtt && onlineState.mqtt.connected) {
+          onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
+        }
+      }, 1600);
 
-      const t2 = setTimeout(() => {
-        if (!onlineState.searching) return;
-        const fairOpp = buildRankedAccount(me.power, null);
-        const check = evaluateAccountFairness(me.power, fairOpp.power);
-        onlineState.checkedCount += 1;
-        addOnlineLog(`🔎 Checked ${fairOpp.name}'s account (Power ${fairOpp.power} vs your ${me.power}) — ✅ FAIR MATCH (${check.pct}% power diff)!`, 'good');
-        const t3 = setTimeout(() => {
+      // Only run bot fallback if user explicitly switched off "Real Players Only"
+      if (!onlineState.realOnly) {
+        const t1 = setTimeout(() => {
           if (!onlineState.searching) return;
-          cancelOnlineMatchmaking(false);
-          startOnlineBattle(fairOpp, { isLiveP2P: false });
-        }, 900);
-        onlineState.fallbackTimers.push(t3);
-      }, 7200);
+          const unfairSide = me.power < 900 ? 'too_strong' : 'too_weak';
+          const unfairAcc = buildRankedAccount(me.power, unfairSide);
+          onlineState.checkedCount += 1;
+          const why = unfairSide === 'too_strong' ? 'too strong' : 'too weak';
+          addOnlineLog(`🔎 Checked ${unfairAcc.name} (Power ${unfairAcc.power} vs your ${me.power}) — ❌ Unfair (${why})! Routing to closer tier & searching again...`, 'warn');
+        }, 4500);
 
-      onlineState.fallbackTimers.push(t1, t2);
+        const t2 = setTimeout(() => {
+          if (!onlineState.searching) return;
+          const fairOpp = buildRankedAccount(me.power, null);
+          const check = evaluateAccountFairness(me.power, fairOpp.power);
+          onlineState.checkedCount += 1;
+          addOnlineLog(`🔎 Checked ${fairOpp.name} (Power ${fairOpp.power} vs your ${me.power}) — ✅ FAIR MATCH (${check.pct}% power diff)!`, 'good');
+          const t3 = setTimeout(() => {
+            if (!onlineState.searching) return;
+            cancelOnlineMatchmaking(true);
+            startOnlineBattle(fairOpp, { isLiveP2P: false });
+          }, 900);
+          onlineState.fallbackTimers.push(t3);
+        }, 7200);
+
+        onlineState.fallbackTimers.push(t1, t2);
+      }
       render();
     }
 
@@ -2716,6 +2855,8 @@
         .map(Number)
         .sort((a, b) => getCardStats(b).power - getCardStats(a).power);
 
+      ensureOnlineSocket();
+      const livePlayers = getLivePlayersCount();
       let squadPower = 0;
       state.selectedSquad.forEach(id => {
         if (state.collection[id]) squadPower += getCardStats(id).power;
@@ -2755,13 +2896,16 @@
           <section class="bg-[var(--card)] border-2 border-emerald-500/60 rounded-2xl p-5 space-y-4 shadow-lg">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="space-y-1">
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-bold">🌐 ONLINE MODE</span>
-                  <span class="text-xs text-[var(--muted-foreground)]">Fairness-Checked 2v2 Matchmaking</span>
+                  <span class="px-2.5 py-0.5 rounded-full bg-[var(--content)] border border-[var(--card-border)] text-xs font-semibold flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full ${onlineState.netStatus === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}"></span>
+                    ${onlineState.netStatus === 'connected' ? `${livePlayers} ${livePlayers === 1 ? 'Player' : 'Players'} Online Right Now` : 'Connecting to Online Lobby...'}
+                  </span>
                 </div>
                 <h2 class="text-xl font-extrabold tracking-tight">Online Pirate Arena</h2>
                 <p class="text-xs text-[var(--muted-foreground)] max-w-xl">
-                  Click <strong>Play Online</strong> to find another player in Online Mode. Before starting, the computer checks their account power to make sure it's a <strong>fair game</strong> (${fairMin}–${fairMax} Power) — if not, it skips them and matches everyone with someone at their own level!
+                  Click <strong>Play Online</strong> to find another real player in Online Mode. Before starting, the computer checks their account power to make sure it's a <strong>fair game</strong> (${fairMin}–${fairMax} Power) — if not, it skips them and matches everyone with someone at their own level!
                 </p>
               </div>
 
@@ -2774,12 +2918,24 @@
               </div>
             </div>
 
-            <!-- Player Name & Big Play Online Button -->
+            <!-- Player Name, Real-Only Toggle & Big Play Online Button -->
             <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--card-border)]">
-              <div class="flex items-center gap-2">
-                <label for="online-name" class="text-xs font-semibold text-[var(--muted-foreground)]">Your Name:</label>
-                <input id="online-name" type="text" maxlength="22" value="${(state.playerName || '').replace(/"/g, '&quot;')}" ${onlineState.searching ? 'disabled' : ''}
-                  class="px-3 py-1.5 rounded-lg text-xs font-bold border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] focus:outline-none focus:border-emerald-400 w-44" />
+              <div class="flex flex-wrap items-center gap-3">
+                <div class="flex items-center gap-2">
+                  <label for="online-name" class="text-xs font-semibold text-[var(--muted-foreground)]">Your Name:</label>
+                  <input id="online-name" type="text" maxlength="22" value="${(state.playerName || '').replace(/"/g, '&quot;')}" ${onlineState.searching ? 'disabled' : ''}
+                    class="px-3 py-1.5 rounded-lg text-xs font-bold border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] focus:outline-none focus:border-emerald-400 w-40" />
+                </div>
+
+                <!-- Real Players Only Toggle -->
+                <div class="flex items-center rounded-lg border border-[var(--border)] bg-[var(--content)] p-0.5 text-xs">
+                  <button id="btn-mode-real" ${onlineState.searching ? 'disabled' : ''} class="px-2.5 py-1 rounded-md font-bold transition-colors cursor-pointer ${onlineState.realOnly ? 'bg-emerald-500 text-black' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}">
+                    👤 Real Players Only
+                  </button>
+                  <button id="btn-mode-bots" ${onlineState.searching ? 'disabled' : ''} class="px-2.5 py-1 rounded-md font-bold transition-colors cursor-pointer ${!onlineState.realOnly ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}">
+                    🤖 Allow Bots
+                  </button>
+                </div>
               </div>
 
               ${onlineState.searching ? `
@@ -2798,13 +2954,51 @@
               `}
             </div>
 
+            <!-- Friend Room Code Bar -->
+            <div class="rounded-xl border border-[var(--card-border)] bg-[var(--content)] p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div class="space-y-0.5">
+                <div class="text-xs font-bold flex items-center gap-1.5">
+                  <span>🔑</span> Battle a Friend (Private Room Code)
+                </div>
+                <div class="text-[11px] text-[var(--muted-foreground)]">
+                  Create a 4-letter code and send it to a friend — or type their code to battle them live!
+                </div>
+              </div>
+
+              ${onlineState.status === 'room_wait' && onlineState.roomCode ? `
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="px-3.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/60 text-emerald-300 font-mono text-base font-black tracking-widest">
+                    ${onlineState.roomCode}
+                  </div>
+                  <button id="btn-copy-room" class="px-3 py-1.5 rounded-lg text-xs font-bold border border-[var(--border)] bg-[var(--card)] hover:border-emerald-400 cursor-pointer">
+                    📋 Copy Code
+                  </button>
+                </div>
+              ` : `
+                <div class="flex flex-wrap items-center gap-2">
+                  <button id="btn-create-room" ${state.selectedSquad.length === 2 && !onlineState.searching ? '' : 'disabled'}
+                    class="px-3.5 py-1.5 rounded-lg text-xs font-bold border border-emerald-500/60 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed">
+                    + Create Room
+                  </button>
+                  <div class="flex items-center gap-1.5">
+                    <input id="join-room-input" type="text" maxlength="4" placeholder="CODE" value="${onlineState.joinInput || ''}" ${onlineState.searching ? 'disabled' : ''}
+                      class="w-20 px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold uppercase text-center tracking-widest border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] focus:outline-none focus:border-emerald-400" />
+                    <button id="btn-join-room" ${state.selectedSquad.length === 2 && !onlineState.searching ? '' : 'disabled'}
+                      class="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed">
+                      Join
+                    </button>
+                  </div>
+                </div>
+              `}
+            </div>
+
             <!-- Live Fairness Matchmaking Panel -->
             ${onlineState.searching || onlineState.logs.length > 0 ? `
               <div class="rounded-xl border border-emerald-500/40 bg-[var(--content)] p-4 space-y-2.5">
                 <div class="flex items-center justify-between gap-2">
                   <div class="flex items-center gap-2 text-xs font-bold ${onlineState.searching ? 'text-emerald-400' : 'text-[var(--muted-foreground)]'}">
                     ${onlineState.searching ? '<span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping"></span>' : '<span>✓</span>'}
-                    <span>${onlineState.searching ? 'Fairness Matchmaker Active — Checking Online Accounts...' : 'Last Matchmaking Log'}</span>
+                    <span>${onlineState.status === 'room_wait' ? `Waiting in Friend Room ${onlineState.roomCode}...` : onlineState.searching ? (onlineState.realOnly ? 'Waiting for a Real Player with a Fair Squad...' : 'Fairness Matchmaker Active — Checking Online Accounts...') : 'Last Matchmaking Log'}</span>
                   </div>
                   <span class="text-[11px] text-[var(--muted-foreground)] tabular-nums">Accounts checked: ${onlineState.checkedCount}</span>
                 </div>
@@ -2860,10 +3054,33 @@
           saveState();
         });
       }
+      const realBtn = document.getElementById('btn-mode-real');
+      if (realBtn) realBtn.addEventListener('click', () => { onlineState.realOnly = true; render(); });
+      const botsBtn = document.getElementById('btn-mode-bots');
+      if (botsBtn) botsBtn.addEventListener('click', () => { onlineState.realOnly = false; render(); });
+
       const playBtn = document.getElementById('btn-play-online');
       if (playBtn) playBtn.addEventListener('click', () => startOnlineMatchmaking());
       const cancelBtn = document.getElementById('btn-cancel-online');
-      if (cancelBtn) cancelBtn.addEventListener('click', () => cancelOnlineMatchmaking(false));
+      if (cancelBtn) cancelBtn.addEventListener('click', () => cancelOnlineMatchmaking(true));
+
+      const createRoomBtn = document.getElementById('btn-create-room');
+      if (createRoomBtn) createRoomBtn.addEventListener('click', () => createFriendRoom());
+      const joinInput = document.getElementById('join-room-input');
+      if (joinInput) {
+        joinInput.addEventListener('input', (ev) => { onlineState.joinInput = ev.target.value.toUpperCase(); });
+      }
+      const joinRoomBtn = document.getElementById('btn-join-room');
+      if (joinRoomBtn) {
+        joinRoomBtn.addEventListener('click', () => joinFriendRoom(joinInput ? joinInput.value : onlineState.joinInput));
+      }
+      const copyRoomBtn = document.getElementById('btn-copy-room');
+      if (copyRoomBtn) {
+        copyRoomBtn.addEventListener('click', () => {
+          try { navigator.clipboard.writeText(onlineState.roomCode); copyRoomBtn.textContent = '✓ Copied!'; } catch {}
+        });
+      }
+
       const autoBtn = document.getElementById('btn-online-autopick');
       if (autoBtn) {
         autoBtn.addEventListener('click', () => {
