@@ -2835,18 +2835,12 @@
           finishBattle(false);
           return;
         }
-        const remEnemies = battle.enemies.filter(e => e.hp > 0 && !e.acted);
-        if (remEnemies.length > 0) {
-          render();
-          scheduleRemoteTurnFallback();
-        } else {
-          battle.turn += 1;
-          battle.phase = 'player';
-          battle.allies.forEach(a => { a.acted = false; a.guarding = false; });
-          battle.enemies.forEach(e => { e.acted = false; });
-          battle.selectedAllyUid = null;
-          render();
-        }
+        battle.turn += 1;
+        battle.phase = 'player';
+        battle.allies.forEach(a => { a.acted = false; a.guarding = false; });
+        battle.enemies.forEach(e => { e.acted = false; });
+        battle.selectedAllyUid = null;
+        render();
       }, 720);
     }
 
@@ -3618,45 +3612,31 @@
           return;
         }
 
-        // Auto-clear selection; if another ally still needs to act, keep phase='player'
-        const remaining = battle.allies.filter(a => a.hp > 0 && !a.acted);
-        if (remaining.length > 0) {
-          battle.selectedAllyUid = battle.auto ? remaining[0].uid : null;
-          render();
-          if (battle.auto) setTimeout(runAutoPlayerStep, 350);
+        // 1 attack per turn: end player's turn immediately and pass to opponent
+        battle.selectedAllyUid = null;
+        battle.phase = 'enemy';
+        battle.enemies.forEach(e => { e.acted = false; });
+        render();
+        if (battle.isLiveP2P) {
+          scheduleRemoteTurnFallback();
         } else {
-          battle.selectedAllyUid = null;
-          battle.phase = 'enemy';
-          battle.enemies.forEach(e => { e.acted = false; });
-          render();
-          if (battle.isLiveP2P) {
-            scheduleRemoteTurnFallback();
-          } else {
-            setTimeout(() => runEnemyAttackStep(0), 420);
-          }
+          setTimeout(() => runEnemyAttackStep(), 420);
         }
       }, 720);
     }
 
-    function runEnemyAttackStep(enemyIdx) {
+    function runEnemyAttackStep() {
       if (!battle || battle.over) return;
-      while (enemyIdx < battle.enemies.length && battle.enemies[enemyIdx].hp <= 0) {
-        enemyIdx++;
-      }
-      if (enemyIdx >= battle.enemies.length) {
-        // Start next player turn
-        battle.turn += 1;
-        battle.phase = 'player';
-        battle.anim = {};
-        battle.floats = [];
-        battle.allies.forEach(a => { a.acted = false; a.guarding = false; });
-        battle.selectedAllyUid = null;
-        render();
-        if (battle.auto) setTimeout(runAutoPlayerStep, 350);
+      const aliveEnemies = battle.enemies.filter(e => e.hp > 0);
+      if (aliveEnemies.length === 0) {
+        finishBattle(true);
         return;
       }
+      // Alternate which enemy attacks each turn (1 attack per turn)
+      const preferredSlot = battle.nextEnemySlot || 0;
+      const enemy = battle.enemies[preferredSlot]?.hp > 0 ? battle.enemies[preferredSlot] : aliveEnemies[0];
+      battle.nextEnemySlot = (enemy.slot + 1) % battle.enemies.length;
 
-      const enemy = battle.enemies[enemyIdx];
       const aliveAllies = battle.allies.filter(a => a.hp > 0);
       if (aliveAllies.length === 0) {
         finishBattle(false);
@@ -3696,7 +3676,13 @@
           finishBattle(false);
           return;
         }
-        runEnemyAttackStep(enemyIdx + 1);
+        // Start next player turn (1 attack per turn)
+        battle.turn += 1;
+        battle.phase = 'player';
+        battle.allies.forEach(a => { a.acted = false; a.guarding = false; });
+        battle.selectedAllyUid = null;
+        render();
+        if (battle.auto) setTimeout(runAutoPlayerStep, 350);
       }, 720);
     }
 
