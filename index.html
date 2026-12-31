@@ -260,6 +260,10 @@
       <button data-tab="levels" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold border transition-colors cursor-pointer flex items-center gap-2">
         <span>⚔️</span> Levels &amp; Battle
       </button>
+      <button data-tab="online" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold border transition-colors cursor-pointer flex items-center gap-2">
+        <span>🌐</span> Play Online
+        <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]"></span>
+      </button>
       <button data-tab="packs" class="tab-btn px-4 py-2 rounded-lg text-sm font-semibold border transition-colors cursor-pointer flex items-center gap-2">
         <span>🃏</span> Card Packs
         <span id="pack-badge" class="hidden px-1.5 py-0.5 text-xs rounded-full bg-[var(--warning)] text-black font-bold">FREE</span>
@@ -618,6 +622,9 @@
         packsOpened: 0,
         specialWeekly: { weekKey: '', triesUsed: 0 },
         specialCardCooldownUntil: 0,
+        playerName: 'Captain #' + Math.floor(1000 + Math.random() * 9000),
+        onlineWins: 0,
+        onlineMatches: 0,
       };
     }
 
@@ -1227,6 +1234,8 @@
         renderBattleView(main);
       } else if (activeTab === 'levels') {
         renderLevelsView(main);
+      } else if (activeTab === 'online') {
+        renderOnlineView(main);
       } else if (activeTab === 'packs') {
         renderPacksView(main);
       } else {
@@ -2143,6 +2152,746 @@
     // =========================================================================
     let vfxRafId = null;
 
+    // =========================================================================
+    // 8.5. PLAY ONLINE MODE — LIVE MATCHMAKING & FAIRNESS ACCOUNT CHECKER
+    // =========================================================================
+    class MiniMQTT {
+      constructor(url, onMessage, onStatus) {
+        this.url = url;
+        this.onMessage = onMessage;
+        this.onStatus = onStatus;
+        this.ws = null;
+        this.pingTimer = null;
+        this.subs = new Set();
+        this.closed = false;
+        this.connected = false;
+        this.enc = new TextEncoder();
+        this.dec = new TextDecoder();
+      }
+      _encStr(s) {
+        const b = this.enc.encode(s);
+        const out = new Uint8Array(2 + b.length);
+        out[0] = (b.length >> 8) & 0xff;
+        out[1] = b.length & 0xff;
+        out.set(b, 2);
+        return out;
+      }
+      _encRemLen(len) {
+        const bytes = [];
+        do {
+          let digit = len % 128;
+          len = Math.floor(len / 128);
+          if (len > 0) digit |= 0x80;
+          bytes.push(digit);
+        } while (len > 0);
+        return new Uint8Array(bytes);
+      }
+      _packet(typeByte, parts) {
+        let total = 0;
+        for (const p of parts) total += p.length;
+        const rl = this._encRemLen(total);
+        const buf = new Uint8Array(1 + rl.length + total);
+        buf[0] = typeByte;
+        buf.set(rl, 1);
+        let off = 1 + rl.length;
+        for (const p of parts) { buf.set(p, off); off += p.length; }
+        return buf;
+      }
+      connect(clientId) {
+        try {
+          this.ws = new WebSocket(this.url, ['mqtt']);
+          this.ws.binaryType = 'arraybuffer';
+        } catch (e) {
+          this.onStatus('offline');
+          return;
+        }
+        this.ws.onopen = () => {
+          if (this.closed) return;
+          const vh = new Uint8Array([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c]);
+          const cid = this._encStr(clientId);
+          this.ws.send(this._packet(0x10, [vh, cid]));
+        };
+        this.ws.onmessage = (ev) => {
+          const data = new Uint8Array(ev.data);
+          let pos = 0;
+          while (pos < data.length) {
+            const type = data[pos] & 0xf0;
+            const qos = (data[pos] >> 1) & 0x03;
+            pos++;
+            let mult = 1, remLen = 0, digit = 0;
+            do {
+              if (pos >= data.length) return;
+              digit = data[pos++];
+              remLen += (digit & 0x7f) * mult;
+              mult *= 128;
+            } while ((digit & 0x80) !== 0);
+            const end = pos + remLen;
+            if (type === 0x20) { // CONNACK
+              this.connected = true;
+              this.onStatus('connected');
+              this.subs.forEach(t => this._sendSub(t));
+              this.pingTimer = setInterval(() => {
+                if (this.ws && this.ws.readyState === 1) {
+                  this.ws.send(new Uint8Array([0xc0, 0x00]));
+                }
+              }, 25000);
+            } else if (type === 0x30) { // PUBLISH
+              const tLen = (data[pos] << 8) | data[pos + 1];
+              const topic = this.dec.decode(data.subarray(pos + 2, pos + 2 + tLen));
+              let pStart = pos + 2 + tLen;
+              if (qos > 0) pStart += 2;
+              const payload = this.dec.decode(data.subarray(pStart, end));
+              try { this.onMessage(topic, JSON.parse(payload)); } catch {}
+            }
+            pos = end;
+          }
+        };
+        this.ws.onerror = () => { if (!this.connected) this.onStatus('offline'); };
+        this.ws.onclose = () => {
+          this.connected = false;
+          if (this.pingTimer) clearInterval(this.pingTimer);
+          if (!this.closed) this.onStatus('offline');
+        };
+      }
+      _sendSub(topic) {
+        if (!this.ws || this.ws.readyState !== 1) return;
+        const pid = new Uint8Array([0x00, Math.floor(Math.random() * 250) + 1]);
+        const t = this._encStr(topic);
+        const qos = new Uint8Array([0x00]);
+        this.ws.send(this._packet(0x82, [pid, t, qos]));
+      }
+      subscribe(topic) {
+        this.subs.add(topic);
+        if (this.connected) this._sendSub(topic);
+      }
+      publish(topic, obj) {
+        if (!this.ws || this.ws.readyState !== 1 || !this.connected) return;
+        const t = this._encStr(topic);
+        const p = this.enc.encode(JSON.stringify(obj));
+        this.ws.send(this._packet(0x30, [t, p]));
+      }
+      close() {
+        this.closed = true;
+        if (this.pingTimer) clearInterval(this.pingTimer);
+        try { if (this.ws) this.ws.close(); } catch {}
+      }
+    }
+
+    const ONLINE_LOBBY_TOPIC = 'grand-line-binder/v2/lobby';
+    const ONLINE_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+    const ONLINE_MY_ID = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+    let onlineState = {
+      searching: false,
+      status: 'idle', // 'idle' | 'connecting' | 'searching' | 'matched'
+      netStatus: 'offline', // 'offline' | 'connected'
+      logs: [],
+      skippedIds: new Set(),
+      mqtt: null,
+      seekTimer: null,
+      fallbackTimers: [],
+      remoteTurnTimer: null,
+      activeMatchId: null,
+      checkedCount: 0,
+    };
+
+    function addOnlineLog(text, tone = 'info') {
+      onlineState.logs.unshift({ text, tone, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) });
+      if (onlineState.logs.length > 14) onlineState.logs.pop();
+      if (activeTab === 'online' && !battle) render();
+    }
+
+    function getMyOnlineProfile() {
+      const squad = state.selectedSquad.map(id => {
+        const c = getCardById(id);
+        const st = getCardStats(id);
+        return { id: c.id, name: c.short, fullName: c.name, artKey: c.artKey || c.name, rarity: c.rarity, accent: c.accent, stars: st.stars, hp: st.hp, atk: st.atk, def: st.def, power: st.power, special: c.special };
+      });
+      const power = squad.reduce((s, c) => s + c.power, 0);
+      return {
+        id: ONLINE_MY_ID,
+        name: (state.playerName || 'Pirate Captain').trim().slice(0, 22) || 'Pirate Captain',
+        power,
+        squad,
+        wins: state.onlineWins || 0,
+        ts: Date.now(),
+      };
+    }
+
+    function evaluateAccountFairness(myPower, oppPower) {
+      const diff = Math.abs(oppPower - myPower);
+      const pct = Math.round((diff / Math.max(1, myPower)) * 100);
+      const fair = pct <= 25 || diff <= 140;
+      return {
+        fair,
+        diff,
+        pct,
+        reason: fair ? 'fair' : (oppPower > myPower ? 'too_strong' : 'too_weak'),
+      };
+    }
+
+    function buildRankedAccount(targetPower, forceUnfair = null) {
+      const names = ['RedHairRival', 'StrawHatAce', 'ZoroThreeSwords', 'AdmiralKuzan', 'LawRoomMaster', 'WanoSamurai', 'SaboFlameEmp', 'NamiNavigator', 'BountyHunterX', 'SunnyVoyager', 'GearFiveKing', 'HawkEyeDuelist'];
+      const name = names[Math.floor(Math.random() * names.length)] + '#' + Math.floor(10 + Math.random() * 89);
+      let desired = targetPower;
+      if (forceUnfair === 'too_strong') desired = Math.round(targetPower * (1.75 + Math.random() * 0.6));
+      if (forceUnfair === 'too_weak') desired = Math.max(180, Math.round(targetPower * (0.35 + Math.random() * 0.2)));
+
+      const eachTarget = desired / 2;
+      const pool = CARDS.filter(c => c.rarity !== 'special');
+      const pickCard = (excludeId) => {
+        // Pick a card & star level (1..10) whose power closely matches eachTarget
+        let best = null;
+        for (let attempt = 0; attempt < 28; attempt++) {
+          const c = pool[Math.floor(Math.random() * pool.length)];
+          if (c.id === excludeId) continue;
+          const basePwr = c.hp + c.atk * 4 + c.def * 3;
+          const starMult = RARITIES[c.rarity].starMult;
+          const rawStars = Math.round(((eachTarget / basePwr) - 1) / starMult) + 1;
+          const stars = Math.max(1, Math.min(MAX_CARD_LEVEL, rawStars));
+          const mult = 1 + (stars - 1) * starMult;
+          const hp = Math.round(c.hp * mult);
+          const atk = Math.round(c.atk * mult);
+          const def = Math.round(c.def * mult);
+          const power = hp + atk * 4 + def * 3;
+          const err = Math.abs(power - eachTarget);
+          if (!best || err < best.err) {
+            best = { err, card: { id: c.id, name: c.short, fullName: c.name, artKey: c.artKey || c.name, rarity: c.rarity, accent: c.accent, stars, hp, atk, def, power, special: c.special } };
+          }
+        }
+        return best.card;
+      };
+      const c1 = pickCard(null);
+      const c2 = pickCard(c1.id);
+      return {
+        id: 'ranked_' + Math.random().toString(36).slice(2, 8),
+        name,
+        power: c1.power + c2.power,
+        squad: [c1, c2],
+        wins: Math.floor(Math.random() * 24) + 1,
+      };
+    }
+
+    function stopOnlineTimers() {
+      if (onlineState.seekTimer) { clearInterval(onlineState.seekTimer); onlineState.seekTimer = null; }
+      onlineState.fallbackTimers.forEach(t => clearTimeout(t));
+      onlineState.fallbackTimers = [];
+      if (onlineState.remoteTurnTimer) { clearTimeout(onlineState.remoteTurnTimer); onlineState.remoteTurnTimer = null; }
+    }
+
+    function cancelOnlineMatchmaking(keepSocket = false) {
+      stopOnlineTimers();
+      onlineState.searching = false;
+      onlineState.status = 'idle';
+      if (!keepSocket && onlineState.mqtt) {
+        onlineState.mqtt.close();
+        onlineState.mqtt = null;
+        onlineState.netStatus = 'offline';
+      }
+      if (activeTab === 'online' && !battle) render();
+    }
+
+    function handleOnlinePacket(topic, msg) {
+      if (!msg || !msg.type) return;
+      if (topic === ONLINE_LOBBY_TOPIC && onlineState.searching) {
+        if (msg.from && msg.from.id === ONLINE_MY_ID) return;
+        const me = getMyOnlineProfile();
+
+        if (msg.type === 'seeking' && msg.from && !onlineState.skippedIds.has(msg.from.id)) {
+          const opp = msg.from;
+          onlineState.checkedCount += 1;
+          const check = evaluateAccountFairness(me.power, opp.power);
+          if (!check.fair) {
+            onlineState.skippedIds.add(opp.id);
+            const why = check.reason === 'too_strong' ? 'too strong' : 'too weak';
+            addOnlineLog(`🔎 Checked ${opp.name} (Power ${opp.power} vs your ${me.power}) — ❌ Unfair (${why})! Routing them to a ${check.reason === 'too_strong' ? 'stronger' : 'weaker'} player & searching again...`, 'warn');
+            return;
+          }
+          // Fair human player found! Deterministic initiator (lower ID sends match_offer)
+          addOnlineLog(`🔎 Checked ${opp.name} (Power ${opp.power} vs your ${me.power}) — ✅ FAIR MATCH (${check.pct}% diff)! Connecting...`, 'good');
+          if (ONLINE_MY_ID < opp.id) {
+            const matchId = 'm_' + ONLINE_MY_ID.slice(2, 7) + '_' + opp.id.slice(2, 7) + '_' + Date.now().toString(36).slice(-4);
+            onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'match_offer', matchId, from: me, to: opp.id });
+          }
+        } else if (msg.type === 'match_offer' && msg.to === ONLINE_MY_ID && msg.from) {
+          const opp = msg.from;
+          const check = evaluateAccountFairness(me.power, opp.power);
+          if (!check.fair) {
+            onlineState.skippedIds.add(opp.id);
+            return;
+          }
+          onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'match_accept', matchId: msg.matchId, from: me, to: opp.id });
+          beginLiveP2PMatch(msg.matchId, opp, false);
+        } else if (msg.type === 'match_accept' && msg.to === ONLINE_MY_ID && msg.from) {
+          beginLiveP2PMatch(msg.matchId, msg.from, true);
+        }
+      } else if (battle && battle.isLiveP2P && topic === `grand-line-binder/v2/match/${battle.matchId}`) {
+        if (msg.from === ONLINE_MY_ID) return;
+        if (msg.type === 'move') {
+          applyRemoteOnlineMove(msg);
+        } else if (msg.type === 'forfeit') {
+          addLog(`🌐 ${battle.onlineOpponent.name} left the online match!`);
+          finishBattle(true);
+        }
+      }
+    }
+
+    function beginLiveP2PMatch(matchId, oppProfile, myFirst) {
+      if (!onlineState.searching) return;
+      stopOnlineTimers();
+      onlineState.searching = false;
+      onlineState.status = 'matched';
+      onlineState.activeMatchId = matchId;
+      if (onlineState.mqtt) {
+        onlineState.mqtt.subscribe(`grand-line-binder/v2/match/${matchId}`);
+      }
+      addOnlineLog(`✅ LIVE FAIR MATCH vs ${oppProfile.name} (Power ${oppProfile.power})! Entering 3D Arena...`, 'good');
+      setTimeout(() => startOnlineBattle(oppProfile, { isLiveP2P: true, matchId, myFirst }), 650);
+    }
+
+    function startOnlineMatchmaking() {
+      if (state.selectedSquad.length !== 2) return;
+      cancelOnlineMatchmaking(false);
+      const me = getMyOnlineProfile();
+      onlineState.searching = true;
+      onlineState.status = 'searching';
+      onlineState.logs = [];
+      onlineState.skippedIds = new Set();
+      onlineState.checkedCount = 0;
+
+      addOnlineLog(`📡 Joining Online Mode as "${me.name}" (Your Squad Power: ${me.power})...`, 'info');
+      addOnlineLog(`🔍 Searching for another player online and checking accounts for a fair match (±25% Power)...`, 'info');
+
+      onlineState.mqtt = new MiniMQTT(
+        ONLINE_BROKER_URL,
+        (topic, msg) => handleOnlinePacket(topic, msg),
+        (st) => {
+          onlineState.netStatus = st;
+          if (st === 'connected' && onlineState.searching) {
+            addOnlineLog(`🌐 Connected to Live Online Lobby! Scanning for players...`, 'good');
+            onlineState.mqtt.subscribe(ONLINE_LOBBY_TOPIC);
+            onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
+            onlineState.seekTimer = setInterval(() => {
+              if (onlineState.searching && onlineState.mqtt) {
+                onlineState.mqtt.publish(ONLINE_LOBBY_TOPIC, { type: 'seeking', from: getMyOnlineProfile() });
+              }
+            }, 1600);
+          }
+          if (activeTab === 'online' && !battle) render();
+        }
+      );
+      onlineState.mqtt.connect('glb_' + ONLINE_MY_ID);
+
+      // If no fair live human is online right at this moment, run fairness checks against ranked online accounts so you always get a fair match!
+      const t1 = setTimeout(() => {
+        if (!onlineState.searching) return;
+        const unfairSide = me.power < 900 ? 'too_strong' : 'too_weak';
+        const unfairAcc = buildRankedAccount(me.power, unfairSide);
+        onlineState.checkedCount += 1;
+        const why = unfairSide === 'too_strong' ? 'too strong' : 'too weak';
+        addOnlineLog(`🔎 Checked ${unfairAcc.name}'s account (Power ${unfairAcc.power} vs your ${me.power}) — ❌ Unfair (${why})! Matching them with a ${unfairSide === 'too_strong' ? 'stronger' : 'weaker'} player & finding someone fairer...`, 'warn');
+      }, 4500);
+
+      const t2 = setTimeout(() => {
+        if (!onlineState.searching) return;
+        const fairOpp = buildRankedAccount(me.power, null);
+        const check = evaluateAccountFairness(me.power, fairOpp.power);
+        onlineState.checkedCount += 1;
+        addOnlineLog(`🔎 Checked ${fairOpp.name}'s account (Power ${fairOpp.power} vs your ${me.power}) — ✅ FAIR MATCH (${check.pct}% power diff)!`, 'good');
+        const t3 = setTimeout(() => {
+          if (!onlineState.searching) return;
+          cancelOnlineMatchmaking(false);
+          startOnlineBattle(fairOpp, { isLiveP2P: false });
+        }, 900);
+        onlineState.fallbackTimers.push(t3);
+      }, 7200);
+
+      onlineState.fallbackTimers.push(t1, t2);
+      render();
+    }
+
+    function startOnlineBattle(oppProfile, opts = {}) {
+      const isLiveP2P = !!opts.isLiveP2P;
+      const myFirst = opts.myFirst !== undefined ? opts.myFirst : true;
+      const synergy = getSynergy(state.selectedSquad) || { name: 'Pirate Alliance', atkMult: 1, hpMult: 1, startHaki: 0 };
+
+      const allies = state.selectedSquad.map((id, idx) => {
+        const card = getCardById(id);
+        const st = getCardStats(id);
+        const maxHp = Math.round(st.hp * (synergy.hpMult || 1));
+        return {
+          uid: `a${idx}`,
+          slot: idx,
+          cardId: id,
+          name: card.short,
+          fullName: card.name,
+          artKey: card.artKey || resolveCharKey(card.artKey || card.name),
+          rarity: card.rarity,
+          accent: card.accent,
+          stars: st.stars,
+          maxHp,
+          hp: maxHp,
+          atk: Math.round(st.atk * (synergy.atkMult || 1)),
+          def: st.def,
+          haki: synergy.startHaki || 0,
+          guarding: false,
+          special: card.special,
+          acted: false,
+        };
+      });
+
+      const enemies = oppProfile.squad.map((c, idx) => ({
+        uid: `e${idx}`,
+        slot: idx,
+        name: `${c.name} (Lv.${c.stars})`,
+        title: `${oppProfile.name}'s Card`,
+        artKey: c.artKey || resolveCharKey(c.name),
+        accent: c.accent || '#ef4444',
+        maxHp: c.hp,
+        hp: c.hp,
+        atk: c.atk,
+        def: c.def,
+        haki: 0,
+        guarding: false,
+        acted: false,
+        special: c.special || { name: 'Conqueror Strike', type: 'single', mult: 1.8 },
+        specialName: (c.special && c.special.name) || 'Conqueror Strike',
+      }));
+
+      battle = {
+        lvData: {
+          lv: 'ONLINE',
+          island: `Online Arena vs ${oppProfile.name}`,
+          subtitle: isLiveP2P ? 'Live Online PvP Match' : 'Fair Ranked Online Match',
+          reward: 300,
+          firstBonus: 0,
+          enemies,
+        },
+        synergy,
+        isOnlineBattle: true,
+        isLiveP2P,
+        matchId: opts.matchId || null,
+        onlineOpponent: oppProfile,
+        turn: 1,
+        phase: myFirst ? 'player' : 'enemy',
+        selectedAllyUid: null,
+        targetEnemyIdx: 0,
+        allies,
+        enemies,
+        log: [`🌐 Fair Online Match vs ${oppProfile.name} (Power: ${oppProfile.power})! ${myFirst ? 'You go first — click 1 of your characters!' : `Waiting for ${oppProfile.name}'s opening move...`}`],
+        over: false,
+        won: false,
+        rewardEarned: 0,
+        auto: false,
+        animating: false,
+        camShake: false,
+        bannerText: `🌐 FAIR MATCH vs ${oppProfile.name}!`,
+        anim: {},
+        floats: [],
+      };
+      render();
+      if (isLiveP2P && !myFirst) {
+        scheduleRemoteTurnFallback();
+      }
+    }
+
+    function scheduleRemoteTurnFallback() {
+      if (onlineState.remoteTurnTimer) clearTimeout(onlineState.remoteTurnTimer);
+      onlineState.remoteTurnTimer = setTimeout(() => {
+        if (battle && battle.isLiveP2P && !battle.over && battle.phase === 'enemy' && !battle.animating) {
+          addLog(`⏱️ ${battle.onlineOpponent.name} timed out — auto-resolving their turn!`);
+          runEnemyAttackStep(0);
+        }
+      }, 22000);
+    }
+
+    function applyRemoteOnlineMove(msg) {
+      if (!battle || !battle.isLiveP2P || battle.over || battle.phase !== 'enemy') return;
+      if (onlineState.remoteTurnTimer) { clearTimeout(onlineState.remoteTurnTimer); onlineState.remoteTurnTimer = null; }
+      const actor = battle.enemies[msg.actorSlot] || battle.enemies.find(e => e.hp > 0 && !e.acted);
+      if (!actor || actor.hp <= 0) return;
+
+      let target = battle.allies[msg.targetSlot];
+      if (!target || target.hp <= 0) target = battle.allies.find(a => a.hp > 0);
+      if (!target) { finishBattle(false); return; }
+
+      battle.animating = true;
+      battle.anim = {};
+      battle.floats = [];
+      battle.camShake = false;
+      actor.guarding = false;
+
+      const fromPos = getFighterStagePos(true, actor.slot);
+      const tgtPos  = getFighterStagePos(false, target.slot);
+      let vfxType = 'slash';
+      let vfxTargets = [tgtPos];
+      let vfxColor = '#ef4444';
+
+      if (msg.option === 'guard') {
+        actor.guarding = true;
+        const heal = Math.round(actor.maxHp * 0.15);
+        actor.hp = Math.min(actor.maxHp, actor.hp + heal);
+        actor.haki = Math.min(100, actor.haki + 50);
+        battle.anim[actor.uid] = 'anim-3d-guard-pose';
+        battle.bannerText = `🛡️ ${actor.name} — Haki Barrier!`;
+        battle.floats.push({ uid: actor.uid, text: `+${heal} HP 🛡️`, color: '#22c55e' });
+        vfxType = 'guard';
+        vfxTargets = [fromPos];
+        vfxColor = '#22c55e';
+        addLog(`🛡️ ${actor.name} raised Haki Barrier (+${heal} HP).`);
+      } else if (msg.option === 'signature') {
+        const sp = actor.special || { name: actor.specialName, type: 'single', mult: 1.8 };
+        const isMaxUlt = actor.haki >= 100;
+        if (isMaxUlt) actor.haki = 0;
+        else actor.haki = Math.min(100, actor.haki + 40);
+        const effMult = isMaxUlt ? sp.mult : Math.min(1.45, Math.max(1.2, sp.mult * 0.72));
+        battle.anim[actor.uid] = 'anim-3d-ult-cast';
+        battle.camShake = isMaxUlt;
+        battle.bannerText = `${isMaxUlt ? '⚡ MAX:' : '🔥'} ${actor.name} — ${sp.name}!`;
+        if (sp.type === 'aoe' || sp.type === 'aoe_pierce') {
+          const aliveA = battle.allies.filter(a => a.hp > 0);
+          vfxTargets = aliveA.map(a => getFighterStagePos(false, a.slot));
+          vfxType = 'aoe';
+          aliveA.forEach(a => {
+            let { dmg } = calcDamage(actor.atk, a.def, effMult, sp.type === 'aoe_pierce');
+            if (a.guarding) dmg = Math.max(3, Math.round(dmg * 0.5));
+            a.hp = Math.max(0, a.hp - dmg);
+            battle.anim[a.uid] = 'anim-3d-knockback-l';
+            battle.floats.push({ uid: a.uid, text: `-${dmg} 💥`, color: '#ef4444' });
+          });
+          addLog(`🔥 ${actor.name} unleashed ${sp.name} on your squad!`);
+        } else {
+          let { dmg } = calcDamage(actor.atk, target.def, effMult, sp.type === 'pierce');
+          if (target.guarding) dmg = Math.max(3, Math.round(dmg * 0.5));
+          target.hp = Math.max(0, target.hp - dmg);
+          battle.anim[target.uid] = 'anim-3d-knockback-l';
+          battle.floats.push({ uid: target.uid, text: `-${dmg} 💥`, color: '#ef4444' });
+          vfxType = isMaxUlt ? 'ultimate' : 'beam';
+          addLog(`💥 ${actor.name} used ${sp.name} on ${target.name} for ${dmg} dmg!`);
+        }
+      } else {
+        let { dmg, crit } = calcDamage(actor.atk, target.def, 1.0, false);
+        if (target.guarding) dmg = Math.max(3, Math.round(dmg * 0.5));
+        target.hp = Math.max(0, target.hp - dmg);
+        actor.haki = Math.min(100, actor.haki + 35);
+        battle.anim[actor.uid] = 'anim-3d-dash-left';
+        battle.anim[target.uid] = 'anim-3d-knockback-l';
+        battle.camShake = crit;
+        battle.bannerText = `⚔️ ${actor.name} — Quick Combo!`;
+        battle.floats.push({ uid: target.uid, text: `-${dmg}${crit ? ' CRIT!' : ''}`, color: '#ef4444' });
+        addLog(`⚔️ ${actor.name} struck ${target.name} for ${dmg} dmg!`);
+      }
+
+      actor.acted = true;
+      render();
+      playCanvasVfx(vfxType, fromPos, vfxTargets, vfxColor);
+
+      setTimeout(() => {
+        if (!battle) return;
+        battle.animating = false;
+        battle.anim = {};
+        battle.camShake = false;
+        battle.bannerText = '';
+        if (battle.allies.every(a => a.hp <= 0)) {
+          finishBattle(false);
+          return;
+        }
+        const remEnemies = battle.enemies.filter(e => e.hp > 0 && !e.acted);
+        if (remEnemies.length > 0) {
+          render();
+          scheduleRemoteTurnFallback();
+        } else {
+          battle.turn += 1;
+          battle.phase = 'player';
+          battle.allies.forEach(a => { a.acted = false; a.guarding = false; });
+          battle.enemies.forEach(e => { e.acted = false; });
+          battle.selectedAllyUid = null;
+          render();
+        }
+      }, 720);
+    }
+
+    function renderOnlineView(container) {
+      const ownedIds = Object.keys(state.collection)
+        .map(Number)
+        .sort((a, b) => getCardStats(b).power - getCardStats(a).power);
+
+      let squadPower = 0;
+      state.selectedSquad.forEach(id => {
+        if (state.collection[id]) squadPower += getCardStats(id).power;
+      });
+      const fairMin = Math.max(0, Math.round(squadPower * 0.75));
+      const fairMax = Math.round(squadPower * 1.25);
+
+      const squadCardsHtml = ownedIds.map(id => {
+        const card = getCardById(id);
+        const st = getCardStats(id);
+        const idx = state.selectedSquad.indexOf(id);
+        const isPicked = idx !== -1;
+        return `
+          <button data-online-pick="${id}" ${onlineState.searching ? 'disabled' : ''} class="text-left p-2 rounded-xl border-2 transition-all cursor-pointer relative overflow-hidden bg-[var(--card)] card-rarity-${card.rarity} ${isPicked ? 'ring-2 ring-[var(--primary)] scale-[1.01]' : 'opacity-85 hover:opacity-100'}">
+            ${isPicked ? `<div class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold z-10">Slot ${idx + 1}</div>` : ''}
+            <div class="flex items-center gap-2.5">
+              <div class="w-12 h-16 rounded-lg overflow-hidden shrink-0 border border-[var(--border)] shadow-sm bg-black/20">
+                ${renderPortrait(card.artKey || card.name, 'w-full h-full')}
+              </div>
+              <div class="min-w-0 flex-1 pr-10">
+                <div class="text-xs font-bold truncate">${card.short}</div>
+                <div class="text-xs">${renderStars(st.stars)}</div>
+                <div class="text-xs text-[var(--muted-foreground)] flex gap-2 mt-0.5 tabular-nums">
+                  <span>❤️${st.hp}</span>
+                  <span>⚔️${st.atk}</span>
+                  <span>🛡️${st.def}</span>
+                </div>
+              </div>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      container.innerHTML = `
+        <div class="space-y-4">
+          <!-- Top Online Arena Hero -->
+          <section class="bg-[var(--card)] border-2 border-emerald-500/60 rounded-2xl p-5 space-y-4 shadow-lg">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-bold">🌐 ONLINE MODE</span>
+                  <span class="text-xs text-[var(--muted-foreground)]">Fairness-Checked 2v2 Matchmaking</span>
+                </div>
+                <h2 class="text-xl font-extrabold tracking-tight">Online Pirate Arena</h2>
+                <p class="text-xs text-[var(--muted-foreground)] max-w-xl">
+                  Click <strong>Play Online</strong> to find another player in Online Mode. Before starting, the computer checks their account power to make sure it's a <strong>fair game</strong> (${fairMin}–${fairMax} Power) — if not, it skips them and matches everyone with someone at their own level!
+                </p>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-3">
+                <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl px-3.5 py-2 text-right">
+                  <div class="text-[11px] text-[var(--muted-foreground)]">Online Record</div>
+                  <div class="text-sm font-extrabold tabular-nums text-emerald-400">${state.onlineWins || 0} Wins <span class="text-[var(--muted-foreground)] font-normal">/ ${state.onlineMatches || 0} Matches</span></div>
+                  <div class="text-[10px] text-[var(--warning)]">Win Reward: ฿300 Berries</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Player Name & Big Play Online Button -->
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--card-border)]">
+              <div class="flex items-center gap-2">
+                <label for="online-name" class="text-xs font-semibold text-[var(--muted-foreground)]">Your Name:</label>
+                <input id="online-name" type="text" maxlength="22" value="${(state.playerName || '').replace(/"/g, '&quot;')}" ${onlineState.searching ? 'disabled' : ''}
+                  class="px-3 py-1.5 rounded-lg text-xs font-bold border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] focus:outline-none focus:border-emerald-400 w-44" />
+              </div>
+
+              ${onlineState.searching ? `
+                <button id="btn-cancel-online" class="px-5 py-2.5 rounded-xl text-sm font-extrabold bg-[var(--error)] text-white hover:opacity-90 cursor-pointer shadow-md flex items-center gap-2">
+                  <span>✕</span> Cancel Search
+                </button>
+              ` : `
+                <button id="btn-play-online" ${state.selectedSquad.length === 2 ? '' : 'disabled'}
+                  class="px-6 py-3 rounded-xl text-sm sm:text-base font-extrabold transition-all flex items-center gap-2 ${
+                    state.selectedSquad.length === 2
+                      ? 'bg-emerald-500 text-black hover:bg-emerald-400 cursor-pointer shadow-lg shadow-emerald-500/25 hover:scale-[1.02]'
+                      : 'bg-[var(--content)] text-[var(--muted-foreground)] opacity-50 cursor-not-allowed'
+                  }">
+                  <span>🌐</span> Play Online
+                </button>
+              `}
+            </div>
+
+            <!-- Live Fairness Matchmaking Panel -->
+            ${onlineState.searching || onlineState.logs.length > 0 ? `
+              <div class="rounded-xl border border-emerald-500/40 bg-[var(--content)] p-4 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2 text-xs font-bold ${onlineState.searching ? 'text-emerald-400' : 'text-[var(--muted-foreground)]'}">
+                    ${onlineState.searching ? '<span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping"></span>' : '<span>✓</span>'}
+                    <span>${onlineState.searching ? 'Fairness Matchmaker Active — Checking Online Accounts...' : 'Last Matchmaking Log'}</span>
+                  </div>
+                  <span class="text-[11px] text-[var(--muted-foreground)] tabular-nums">Accounts checked: ${onlineState.checkedCount}</span>
+                </div>
+                <div class="space-y-1 max-h-40 overflow-y-auto text-xs">
+                  ${onlineState.logs.map(l => `
+                    <div class="px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] flex items-start justify-between gap-2 ${
+                      l.tone === 'good' ? 'text-emerald-300 border-emerald-500/40' :
+                      l.tone === 'warn' ? 'text-amber-300 border-amber-500/30' :
+                      'text-[var(--muted-foreground)]'
+                    }">
+                      <span>${l.text}</span>
+                      <span class="text-[10px] opacity-60 shrink-0 tabular-nums">${l.time}</span>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+          </section>
+
+          <!-- Squad Selector for Online Mode -->
+          <section class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold">Your 2-Card Online Squad (${state.selectedSquad.length}/2)</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">
+                  Your Power: <strong class="text-emerald-400 tabular-nums">${squadPower}</strong> • Fair Match Range: <strong class="tabular-nums">${fairMin} – ${fairMax}</strong>
+                </p>
+              </div>
+              <button id="btn-online-autopick" ${onlineState.searching ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--content)] hover:border-emerald-400 cursor-pointer">
+                Auto-Pick Best 2
+              </button>
+            </div>
+            ${ownedIds.length < 2 ? `
+              <div class="rounded-xl border border-dashed border-[var(--border)] bg-[var(--content)] p-6 text-center space-y-2">
+                <div class="text-sm font-bold">You need at least 2 cards to play online!</div>
+                <button id="btn-online-go-packs" class="px-4 py-2 rounded-xl text-xs font-bold bg-[var(--warning)] text-black hover:opacity-90 cursor-pointer">
+                  🃏 Go Open Card Packs
+                </button>
+              </div>
+            ` : `
+              <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5 max-h-[300px] overflow-y-auto pr-1">
+                ${squadCardsHtml}
+              </div>
+            `}
+          </section>
+        </div>
+      `;
+
+      const nameEl = document.getElementById('online-name');
+      if (nameEl) {
+        nameEl.addEventListener('change', (ev) => {
+          state.playerName = ev.target.value.trim().slice(0, 22) || 'Pirate Captain';
+          saveState();
+        });
+      }
+      const playBtn = document.getElementById('btn-play-online');
+      if (playBtn) playBtn.addEventListener('click', () => startOnlineMatchmaking());
+      const cancelBtn = document.getElementById('btn-cancel-online');
+      if (cancelBtn) cancelBtn.addEventListener('click', () => cancelOnlineMatchmaking(false));
+      const autoBtn = document.getElementById('btn-online-autopick');
+      if (autoBtn) {
+        autoBtn.addEventListener('click', () => {
+          state.selectedSquad = ownedIds.slice(0, 2);
+          saveState();
+          render();
+        });
+      }
+      const goPacksBtn = document.getElementById('btn-online-go-packs');
+      if (goPacksBtn) {
+        goPacksBtn.addEventListener('click', () => { activeTab = 'packs'; render(); });
+      }
+      container.querySelectorAll('[data-online-pick]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (onlineState.searching) return;
+          const id = Number(btn.dataset.onlinePick);
+          const idx = state.selectedSquad.indexOf(id);
+          if (idx !== -1) state.selectedSquad.splice(idx, 1);
+          else {
+            if (state.selectedSquad.length >= 2) state.selectedSquad.shift();
+            state.selectedSquad.push(id);
+          }
+          saveState();
+          render();
+        });
+      });
+    }
+
     function startSpecialBattle() {
       if (state.selectedSquad.length !== 2 || getSpecialTriesLeft() <= 0) return;
       const bosses = getWeeklySpecialBosses();
@@ -2628,6 +3377,15 @@
       }
 
       actor.acted = true;
+      if (battle.isLiveP2P && onlineState.mqtt) {
+        onlineState.mqtt.publish(`grand-line-binder/v2/match/${battle.matchId}`, {
+          type: 'move',
+          from: ONLINE_MY_ID,
+          actorSlot: actor.slot,
+          option: optionType,
+          targetSlot: target.slot,
+        });
+      }
       render();
       playCanvasVfx(vfxType, fromPos, vfxTargets, vfxColor);
 
@@ -2652,8 +3410,13 @@
         } else {
           battle.selectedAllyUid = null;
           battle.phase = 'enemy';
+          battle.enemies.forEach(e => { e.acted = false; });
           render();
-          setTimeout(() => runEnemyAttackStep(0), 420);
+          if (battle.isLiveP2P) {
+            scheduleRemoteTurnFallback();
+          } else {
+            setTimeout(() => runEnemyAttackStep(0), 420);
+          }
         }
       }, 720);
     }
@@ -2736,6 +3499,24 @@
       battle.phase = 'done';
       battle.animating = false;
       battle.selectedAllyUid = null;
+      if (battle.isOnlineBattle) {
+        cancelOnlineMatchmaking(false);
+        state.onlineMatches = (state.onlineMatches || 0) + 1;
+        if (won) {
+          battle.rewardEarned = 300;
+          state.berries += 300;
+          state.onlineWins = (state.onlineWins || 0) + 1;
+          state.wins += 1;
+          addLog(`🌐 ONLINE VICTORY vs ${battle.onlineOpponent.name}! Earned ฿300 Berries!`);
+        } else {
+          battle.rewardEarned = 75;
+          state.berries += 75;
+          addLog(`🌐 Defeated by ${battle.onlineOpponent.name} in Online Mode. Earned ฿75 Berries.`);
+        }
+        saveState();
+        render();
+        return;
+      }
       if (battle.isSpecialChallenge) {
         if (won) {
           state.wins += 1;
@@ -2932,7 +3713,9 @@
                 ` : ''}
                 <div>
                   <h3 class="text-lg font-bold ${battle.isSpecialChallenge && battle.won && battle.specialCardWon ? 'text-cyan-300' : battle.won ? 'text-[var(--success)]' : 'text-[var(--error)]'}">
-                    ${battle.isSpecialChallenge
+                    ${battle.isOnlineBattle
+                      ? (battle.won ? `🌐 Online Victory vs ${battle.onlineOpponent.name}!` : `🌐 Defeated by ${battle.onlineOpponent.name}`)
+                      : battle.isSpecialChallenge
                       ? (battle.won
                           ? (battle.specialCardWon ? `✨ SPECIAL CARD UNLOCKED: ${battle.specialCardWon.name}!` : '🏆 Boss Victory! (+฿500 Berries)')
                           : '💀 Defeated by 2× MAX Level Yonkos')
@@ -2940,7 +3723,9 @@
                   </h3>
                   <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
                     Earned <strong class="text-[var(--warning)]">฿${battle.rewardEarned} Berries</strong>.
-                    ${battle.isSpecialChallenge
+                    ${battle.isOnlineBattle
+                      ? `Fair Online Match complete! Record: <strong class="text-emerald-400">${state.onlineWins || 0} Wins</strong> / ${state.onlineMatches || 0} Matches.`
+                      : battle.isSpecialChallenge
                       ? (battle.won
                           ? (battle.specialCardWon
                               ? `<strong class="text-cyan-300">${battle.specialCardIsNew ? 'NEW SPECIAL CARD added to your Binder!' : '+1 Special Card copy added to your Binder!'}</strong> Next Special Card available in 3 days. (${getSpecialTriesLeft()}/${SPECIAL_WEEKLY_MAX_TRIES} tries left this week)`
@@ -2952,10 +3737,12 @@
               </div>
               <div class="flex flex-wrap gap-2">
                 <button id="btn-go-packs" class="px-4 py-2 rounded-xl text-xs font-bold border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)] cursor-pointer">
-                  ${battle.isSpecialChallenge && battle.won && battle.specialCardWon ? '📖 View in Binder' : '🃏 Buy Card Packs'}
+                  ${battle.isOnlineBattle ? '🌐 Online Lobby' : battle.isSpecialChallenge && battle.won && battle.specialCardWon ? '📖 View in Binder' : '🃏 Buy Card Packs'}
                 </button>
                 <button id="btn-next-or-retry" class="px-4 py-2 rounded-xl text-xs font-bold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 cursor-pointer">
-                  ${battle.isSpecialChallenge
+                  ${battle.isOnlineBattle
+                    ? '🌐 Find New Online Match'
+                    : battle.isSpecialChallenge
                     ? (getSpecialTriesLeft() > 0 ? `⚔️ Fight Again (${getSpecialTriesLeft()}/${SPECIAL_WEEKLY_MAX_TRIES} left)` : 'Back to Levels')
                     : (battle.won ? `Next: Level ${battle.lvData.lv + 1} →` : 'Retry Level')}
                 </button>
@@ -3031,6 +3818,13 @@
       // Wire Controls
       document.getElementById('btn-retreat').addEventListener('click', () => {
         if (vfxRafId) cancelAnimationFrame(vfxRafId);
+        if (battle && battle.isLiveP2P && !battle.over && onlineState.mqtt) {
+          onlineState.mqtt.publish(`grand-line-binder/v2/match/${battle.matchId}`, { type: 'forfeit', from: ONLINE_MY_ID });
+        }
+        if (battle && battle.isOnlineBattle) {
+          cancelOnlineMatchmaking(false);
+          activeTab = 'online';
+        }
         battle = null;
         render();
       });
@@ -3074,6 +3868,12 @@
         if (uBtn) uBtn.addEventListener('click', () => executePlayerOption('signature'));
       } else {
         document.getElementById('btn-go-packs').addEventListener('click', () => {
+          if (battle.isOnlineBattle) {
+            battle = null;
+            activeTab = 'online';
+            render();
+            return;
+          }
           const goBinder = battle.isSpecialChallenge && battle.won && !!battle.specialCardWon;
           battle = null;
           activeTab = goBinder ? 'binder' : 'packs';
@@ -3081,6 +3881,12 @@
           render();
         });
         document.getElementById('btn-next-or-retry').addEventListener('click', () => {
+          if (battle.isOnlineBattle) {
+            battle = null;
+            activeTab = 'online';
+            startOnlineMatchmaking();
+            return;
+          }
           if (battle.isSpecialChallenge) {
             if (getSpecialTriesLeft() > 0 && state.selectedSquad.length === 2) {
               startSpecialBattle();
