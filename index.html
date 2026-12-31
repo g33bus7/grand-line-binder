@@ -695,10 +695,23 @@
       return `${d.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
     }
 
+    function rollNewSpecialBossPair(excludeIds = []) {
+      const yonkos = CARDS.filter(c => c.rarity === 'mythic');
+      const fresh = yonkos.filter(c => !excludeIds.includes(c.id));
+      const pool = fresh.length >= 2 ? [...fresh] : [...yonkos];
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      return [pool[0].id, pool[1].id];
+    }
+
     function getSpecialWeeklyState() {
       const wk = getCurrentWeekKey();
       if (!state.specialWeekly || state.specialWeekly.weekKey !== wk) {
-        state.specialWeekly = { weekKey: wk, triesUsed: 0 };
+        state.specialWeekly = { weekKey: wk, triesUsed: 0, bossPair: rollNewSpecialBossPair() };
+      } else if (!Array.isArray(state.specialWeekly.bossPair) || state.specialWeekly.bossPair.length !== 2) {
+        state.specialWeekly.bossPair = rollNewSpecialBossPair();
       }
       return state.specialWeekly;
     }
@@ -709,14 +722,9 @@
     }
 
     function getWeeklySpecialBosses() {
-      const yonkos = CARDS.filter(c => c.rarity === 'mythic');
-      const wk = getCurrentWeekKey();
-      let seed = 0;
-      for (let i = 0; i < wk.length; i++) seed = (seed * 31 + wk.charCodeAt(i)) % 997;
-      const idx1 = seed % yonkos.length;
-      const idx2 = (idx1 + 1 + (seed % (yonkos.length - 1))) % yonkos.length;
+      const sw = getSpecialWeeklyState();
       const mult = 1 + (MAX_CARD_LEVEL - 1) * RARITIES.mythic.starMult; // Max Lv.10 Yonko multiplier (2.62x)
-      return [yonkos[idx1], yonkos[idx2]].map(c => ({
+      return sw.bossPair.map(id => getCardById(id)).filter(Boolean).map(c => ({
         cardId: c.id,
         name: `${c.short} (Lv.10 MAX)`,
         artKey: c.artKey || c.name,
@@ -2113,11 +2121,12 @@
 
     function startSpecialBattle() {
       if (state.selectedSquad.length !== 2 || getSpecialTriesLeft() <= 0) return;
+      const bosses = getWeeklySpecialBosses();
       const sw = getSpecialWeeklyState();
       sw.triesUsed = (sw.triesUsed || 0) + 1;
+      sw.bossPair = rollNewSpecialBossPair(sw.bossPair);
       saveState();
 
-      const bosses = getWeeklySpecialBosses();
       const lvData = {
         lv: 'SPECIAL',
         island: 'Weekly Special Boss Arena',
